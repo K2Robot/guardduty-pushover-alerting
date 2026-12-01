@@ -1,0 +1,9 @@
+# Local deployment values — never commit real tokens, keys or account IDs
+*-params.json
+*-parameters.json
+parameters*.json
+*.env
+.env*
+samconfig.toml
+.aws-sam/
+packaged*.yaml

@@ -1,0 +1,487 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Centralized GuardDuty High and Critical finding notifications through
+  EventBridge, SQS, Lambda, SSM Parameter Store, and Pushover.
+  Deploy this stack in the GuardDuty delegated administrator account.
+  This stack does not create or modify GuardDuty.
+  Prerequisite: create the Pushover app token and user/group keys as SSM
+  SecureString parameters before deploying (see README).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: GuardDuty filtering
+        Parameters:
+          - MinimumSeverity
+      - Label:
+          default: Pushover configuration
+        Parameters:
+          - PushoverAppTokenParameterName
+          - PushoverUsersParameterName
+          - SecretsKmsKeyArn
+          - CriticalEmergencyPriority
+          - AlertFooterText
+      - Label:
+          default: Notification mute control
+        Parameters:
+          - PushoverEnabledParameterName
+      - Label:
+          default: SQS and Lambda batching
+        Parameters:
+          - QueueBatchSize
+          - MaximumBatchingWindowSeconds
+          - LambdaMaximumConcurrency
+
+Parameters:
+  MinimumSeverity:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    MaxValue: 10
+    Description: Minimum GuardDuty severity. Use 7 for High and Critical findings.
+
+  PushoverAppTokenParameterName:
+    Type: String
+    Default: /guardduty/pushover/app-token
+    AllowedPattern: '^/[a-zA-Z0-9_.\-/]+$'
+    Description: >
+      Name of an existing SSM SecureString parameter holding the Pushover
+      application API token. Must be created before deploying this stack.
+
+  PushoverUsersParameterName:
+    Type: String
+    Default: /guardduty/pushover/users
+    AllowedPattern: '^/[a-zA-Z0-9_.\-/]+$'
+    Description: >
+      Name of an existing SSM SecureString parameter holding comma-separated
+      Pushover user keys or a Pushover group key.
+
+  SecretsKmsKeyArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:[a-z\-]+:kms:[a-z0-9\-]+:[0-9]{12}:key/[a-zA-Z0-9\-]+$'
+    Description: >
+      Optional ARN of a customer-managed KMS key used to encrypt the SecureString
+      parameters. Leave empty when using the default aws/ssm key.
+
+  AlertFooterText:
+    Type: String
+    Default: Check GuardDuty in the delegated administrator account.
+    MaxLength: 200
+    Description: Text shown at the bottom of each Pushover notification.
+
+  PushoverEnabledParameterName:
+    Type: String
+    Default: /guardduty/pushover/enabled
+    AllowedPattern: '^/[a-zA-Z0-9_.\-/]+$'
+    Description: SSM Parameter Store parameter used as the Pushover mute switch.
+
+  QueueBatchSize:
+    Type: Number
+    Default: 1000
+    MinValue: 10
+    MaxValue: 10000
+    Description: Maximum number of SQS messages Lambda can receive in one batch.
+
+  MaximumBatchingWindowSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 0
+    MaxValue: 300
+    Description: Maximum time Lambda waits to build an SQS batch.
+
+  LambdaMaximumConcurrency:
+    Type: Number
+    Default: 2
+    MinValue: 2
+    MaxValue: 20
+    Description: Maximum concurrent Lambda executions for this SQS event source.
+
+  CriticalEmergencyPriority:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: If true, Critical batches use Pushover emergency priority 2.
+
+Conditions:
+  HasCustomKmsKey: !Not [!Equals [!Ref SecretsKmsKeyArn, '']]
+
+Resources:
+  GuardDutyAlertDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-dlq'
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: Purpose
+          Value: GuardDutyPushoverDeadLetterQueue
+
+  GuardDutyAlertQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-queue'
+      MessageRetentionPeriod: 345600
+      VisibilityTimeout: 180
+      ReceiveMessageWaitTimeSeconds: 20
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt GuardDutyAlertDLQ.Arn
+        maxReceiveCount: 5
+      Tags:
+        - Key: Purpose
+          Value: GuardDutyPushoverQueue
+
+  GuardDutyAlertQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref GuardDutyAlertQueue
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeToSendGuardDutyFindings
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action:
+              - sqs:SendMessage
+            Resource: !GetAtt GuardDutyAlertQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${AWS::StackName}-high-critical'
+
+  GuardDutyAlertDLQPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref GuardDutyAlertDLQ
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeToSendUndeliveredEvents
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action:
+              - sqs:SendMessage
+            Resource: !GetAtt GuardDutyAlertDLQ.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${AWS::StackName}-high-critical'
+
+  GuardDutyFindingRule:
+    Type: AWS::Events::Rule
+    DependsOn:
+      - GuardDutyAlertQueuePolicy
+      - GuardDutyAlertDLQPolicy
+    Properties:
+      Name: !Sub '${AWS::StackName}-high-critical'
+      Description: Routes GuardDuty High and Critical findings to SQS.
+      EventBusName: default
+      State: ENABLED
+      EventPattern: !Sub |
+        {
+          "source": ["aws.guardduty"],
+          "detail-type": ["GuardDuty Finding"],
+          "detail": {"severity": [{"numeric": [">=", ${MinimumSeverity}]}]}
+        }
+      Targets:
+        - Id: GuardDutyAlertQueue
+          Arn: !GetAtt GuardDutyAlertQueue.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 86400
+            MaximumRetryAttempts: 10
+          DeadLetterConfig:
+            Arn: !GetAtt GuardDutyAlertDLQ.Arn
+      Tags:
+        - Key: Purpose
+          Value: GuardDutyHighCriticalFiltering
+
+  PushoverEnabledParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Ref PushoverEnabledParameterName
+      Type: String
+      Value: 'true'
+      Description: Set to false to mute GuardDuty Pushover notifications; true to enable.
+      Tier: Standard
+      Tags:
+        Purpose: GuardDutyPushoverMuteSwitch
+
+  GuardDutyPushoverLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-function'
+      RetentionInDays: 30
+      Tags:
+        - Key: Purpose
+          Value: GuardDutyPushoverLogging
+
+  GuardDutyPushoverLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Execution role for the GuardDuty Pushover notification Lambda.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      Policies:
+        - PolicyName: GuardDutyPushoverLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteLambdaLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub '${GuardDutyPushoverLogGroup.Arn}:*'
+              - Sid: ConsumeGuardDutyQueue
+                Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:ChangeMessageVisibility
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt GuardDutyAlertQueue.Arn
+              - Sid: ReadPushoverMuteSwitch
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${PushoverEnabledParameterName}'
+              - Sid: ReadPushoverSecrets
+                Effect: Allow
+                Action:
+                  - ssm:GetParameters
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${PushoverAppTokenParameterName}'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${PushoverUsersParameterName}'
+              - !If
+                - HasCustomKmsKey
+                - Sid: DecryptPushoverSecrets
+                  Effect: Allow
+                  Action:
+                    - kms:Decrypt
+                  Resource: !Ref SecretsKmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub 'ssm.${AWS::Region}.amazonaws.com'
+                - !Ref AWS::NoValue
+      Tags:
+        - Key: Purpose
+          Value: GuardDutyPushoverLambdaExecution
+
+  GuardDutyPushoverFunction:
+    Type: AWS::Lambda::Function
+    DependsOn:
+      - GuardDutyPushoverLogGroup
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-function'
+      Description: Summarizes GuardDuty finding batches and sends Pushover notifications.
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !GetAtt GuardDutyPushoverLambdaRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      ReservedConcurrentExecutions: !Ref LambdaMaximumConcurrency
+      Environment:
+        Variables:
+          ALERTS_ENABLED_PARAMETER: !Ref PushoverEnabledParameterName
+          APP_TOKEN_PARAMETER: !Ref PushoverAppTokenParameterName
+          USERS_PARAMETER: !Ref PushoverUsersParameterName
+          CRITICAL_EMERGENCY_PRIORITY: !Ref CriticalEmergencyPriority
+          MINIMUM_SEVERITY: !Ref MinimumSeverity
+          ALERT_FOOTER_TEXT: !Ref AlertFooterText
+      Tags:
+        - Key: Purpose
+          Value: GuardDutyPushoverNotification
+      Code:
+        ZipFile: |
+          const { SSMClient, GetParameterCommand, GetParametersCommand } = require("@aws-sdk/client-ssm");
+          const ssm = new SSMClient({});
+          const pushoverUrl = "https://api.pushover.net/1/messages.json";
+          const SECRETS_CACHE_TTL_MS = 5 * 60 * 1000;
+          let cachedConfig;
+          let cachedConfigAt = 0;
+
+          function parseBoolean(value) {
+            return String(value || "").trim().toLowerCase() === "true";
+          }
+
+          function escapeHtml(value) {
+            return String(value ?? "")
+              .replaceAll("&", "&amp;")
+              .replaceAll("<", "&lt;")
+              .replaceAll(">", "&gt;")
+              .replaceAll('"', "&quot;")
+              .replaceAll("'", "&#039;");
+          }
+
+          async function alertsAreEnabled() {
+            const response = await ssm.send(new GetParameterCommand({
+              Name: process.env.ALERTS_ENABLED_PARAMETER,
+              WithDecryption: false
+            }));
+            const value = response.Parameter?.Value;
+            if (value === undefined) throw new Error("Pushover enabled parameter has no value");
+            return parseBoolean(value);
+          }
+
+          async function getPushoverConfig() {
+            if (cachedConfig && Date.now() - cachedConfigAt < SECRETS_CACHE_TTL_MS) return cachedConfig;
+            const tokenName = process.env.APP_TOKEN_PARAMETER;
+            const usersName = process.env.USERS_PARAMETER;
+            const response = await ssm.send(new GetParametersCommand({
+              Names: [tokenName, usersName],
+              WithDecryption: true
+            }));
+            if (response.InvalidParameters?.length) {
+              throw new Error(`SSM parameters not found: ${response.InvalidParameters.join(", ")}`);
+            }
+            const values = Object.fromEntries((response.Parameters || []).map(p => [p.Name, p.Value]));
+            const token = String(values[tokenName] || "").trim();
+            const users = String(values[usersName] || "").split(",").map(u => u.trim()).filter(Boolean);
+            if (!token) throw new Error("Pushover app token parameter is empty");
+            if (users.length === 0) throw new Error("Pushover users parameter contains no recipients");
+            cachedConfig = { token, users };
+            cachedConfigAt = Date.now();
+            return cachedConfig;
+          }
+
+          function parseSqsRecords(records) {
+            const findings = [];
+            const minimumSeverity = Number(process.env.MINIMUM_SEVERITY || 7);
+            for (const record of records || []) {
+              const guardDutyEvent = JSON.parse(record.body);
+              const detail = guardDutyEvent.detail || {};
+              const severity = Number(detail.severity || 0);
+              if (severity < minimumSeverity) continue;
+              findings.push({
+                severity,
+                accountId: String(detail.accountId || guardDutyEvent.account || "Unknown")
+              });
+            }
+            return findings;
+          }
+
+          function buildSummary(findings) {
+            const highCount = findings.filter(f => f.severity >= 7 && f.severity < 9).length;
+            const criticalCount = findings.filter(f => f.severity >= 9).length;
+            const accountIds = [...new Set(findings.map(f => f.accountId))].sort();
+            const displayed = accountIds.slice(0, 15);
+            let accountText = displayed.map(escapeHtml).join("<br />");
+            if (accountIds.length > 15) accountText += `<br />+${accountIds.length - 15} more account(s)`;
+            const isCritical = criticalCount > 0;
+            const label = isCritical ? "CRITICAL" : "HIGH";
+            return {
+              title: `GuardDuty ${label} activity`,
+              message: [
+                `<b>${findings.length} High/Critical finding(s) detected</b>`,
+                "",
+                `<b>Critical:</b> ${criticalCount}`,
+                `<b>High:</b> ${highCount}`,
+                "",
+                "<b>Affected AWS accounts:</b>",
+                accountText || "Unknown",
+                "",
+                escapeHtml(process.env.ALERT_FOOTER_TEXT || "Check GuardDuty in the delegated administrator account.")
+              ].join("<br />"),
+              isCritical,
+              highCount,
+              criticalCount,
+              accountIds
+            };
+          }
+
+          async function sendPushoverNotification(token, user, summary) {
+            const emergency = summary.isCritical && parseBoolean(process.env.CRITICAL_EMERGENCY_PRIORITY);
+            const parameters = new URLSearchParams({
+              token,
+              user,
+              title: summary.title,
+              message: summary.message,
+              html: "1",
+              sound: summary.isCritical ? "siren" : "pushover",
+              priority: emergency ? "2" : "1"
+            });
+            if (emergency) {
+              parameters.set("retry", "300");
+              parameters.set("expire", "1800");
+            }
+            const response = await fetch(pushoverUrl, {
+              method: "POST",
+              headers: { "Content-Type": "application/x-www-form-urlencoded" },
+              body: parameters.toString(),
+              signal: AbortSignal.timeout(10000)
+            });
+            const body = await response.text();
+            if (!response.ok) throw new Error(`Pushover returned HTTP ${response.status}: ${body}`);
+          }
+
+          exports.handler = async event => {
+            const recordCount = event.Records?.length || 0;
+            console.log(JSON.stringify({ action: "batch-received", recordCount }));
+
+            if (!(await alertsAreEnabled())) {
+              console.log(JSON.stringify({ action: "notifications-muted", consumedRecords: recordCount }));
+              return { muted: true, processedRecords: recordCount };
+            }
+
+            const findings = parseSqsRecords(event.Records || []);
+            if (findings.length === 0) return { muted: false, findings: 0 };
+
+            const summary = buildSummary(findings);
+            console.log(JSON.stringify({
+              action: "send-pushover-summary",
+              total: findings.length,
+              high: summary.highCount,
+              critical: summary.criticalCount,
+              affectedAccounts: summary.accountIds
+            }));
+
+            const { token, users } = await getPushoverConfig();
+            await Promise.all(users.map(user => sendPushoverNotification(token, user, summary)));
+            return {
+              muted: false,
+              findings: findings.length,
+              high: summary.highCount,
+              critical: summary.criticalCount,
+              affectedAccounts: summary.accountIds.length
+            };
+          };
+
+  GuardDutyQueueEventSource:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      Enabled: true
+      EventSourceArn: !GetAtt GuardDutyAlertQueue.Arn
+      FunctionName: !Ref GuardDutyPushoverFunction
+      BatchSize: !Ref QueueBatchSize
+      MaximumBatchingWindowInSeconds: !Ref MaximumBatchingWindowSeconds
+      ScalingConfig:
+        MaximumConcurrency: !Ref LambdaMaximumConcurrency
+      Tags:
+        - Key: Purpose
+          Value: GuardDutyQueueProcessing
+
+Outputs:
+  EventBridgeRuleName:
+    Value: !Ref GuardDutyFindingRule
+  MainQueueUrl:
+    Value: !Ref GuardDutyAlertQueue
+  DeadLetterQueueUrl:
+    Value: !Ref GuardDutyAlertDLQ
+  LambdaFunctionName:
+    Value: !Ref GuardDutyPushoverFunction
+  MuteParameterName:
+    Value: !Ref PushoverEnabledParameterName
+    Description: Set this parameter to false to mute Pushover and true to enable it.
